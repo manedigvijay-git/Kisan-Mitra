@@ -1,7 +1,7 @@
 import express, { Request, Response } from 'express';
 import path from 'path';
 import dotenv from 'dotenv';
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { createServer as createViteServer } from 'vite';
 
 dotenv.config();
@@ -30,17 +30,13 @@ function getGemini(): GoogleGenAI | null {
   return geminiClient;
 }
 
-// High-speed, high-accuracy multi-model Gemini execution with cascading failover
-// Prioritizes gemini-3.8-flash, falls back to gemini-3.6-flash, and instant failover on quota exceeded/503
-const PRIMARY_MODEL = process.env.GEMINI_MODEL || 'gemini-3.8-flash';
+// Latest everyday Gemini model (gemini-4-hydrogen) at low thinking level for fast, reliable answers
+// Immediately fails over to gemini-3.1-flash-lite (also at ThinkingLevel.LOW) on transient 503/429 spikes
+const PRIMARY_MODEL = 'gemini-4-hydrogen';
 const CANDIDATE_MODELS = [
-  process.env.GEMINI_MODEL,
-  'gemini-3.8-flash',
-  'gemini-3.6-flash',
-  'gemini-3.5-flash-lite',
-  'gemini-flash-lite-latest',
-  'gemini-flash-latest',
-].filter(Boolean) as string[];
+  'gemini-4-hydrogen',
+  'gemini-3.1-flash-lite',
+];
 
 interface GeminiInvocationOptions {
   contents: any;
@@ -52,7 +48,7 @@ async function callModelWithTimeout(
   ai: GoogleGenAI,
   model: string,
   contents: any,
-  timeoutMs = 4000
+  timeoutMs = 15000
 ): Promise<string> {
   let timer: NodeJS.Timeout;
   const timeoutPromise = new Promise<never>((_, reject) => {
@@ -67,6 +63,9 @@ async function callModelWithTimeout(
       contents,
       config: {
         responseMimeType: 'application/json',
+        thinkingConfig: {
+          thinkingLevel: ThinkingLevel.LOW,
+        },
       },
     });
 
@@ -85,29 +84,47 @@ async function callGeminiWithFallback(
   options: GeminiInvocationOptions
 ): Promise<string> {
   const preferred = options.preferredModel || PRIMARY_MODEL;
-  // Ordered unique candidate list
   const modelsToTry = Array.from(new Set([preferred, ...CANDIDATE_MODELS]));
 
   let lastError: any = null;
   const startTime = Date.now();
+  const perModelTimeout = options.timeoutMs || 15000;
 
-  for (const model of modelsToTry) {
-    try {
-      // 10s default timeout per model to give vision and text processing adequate time
-      const perModelTimeout = options.timeoutMs || 10000;
-      const raw = await callModelWithTimeout(
-        ai,
-        model,
-        options.contents,
-        perModelTimeout
-      );
-      console.log(`[Gemini Speed & Accuracy] Answer generated via ${model} in ${Date.now() - startTime}ms`);
-      return raw;
-    } catch (err: any) {
-      const msg = err?.message || String(err);
-      console.warn(`[Gemini Failover] Model ${model} skipped (${msg.slice(0, 95)}). Immediate failover to next candidate...`);
-      lastError = err;
-      // Immediate failover, zero wait
+  // Pass 1: try primary model, immediately fail over to backup on error/503/429
+  // Pass 2: if all models hit transient 503/429 spikes, retry once after brief backoff
+  for (let pass = 0; pass < 2; pass++) {
+    let sawTransientError = false;
+
+    for (const model of modelsToTry) {
+      try {
+        const raw = await callModelWithTimeout(
+          ai,
+          model,
+          options.contents,
+          perModelTimeout
+        );
+        console.log(`[Gemini] Answer generated via ${model} (ThinkingLevel.LOW) in ${Date.now() - startTime}ms`);
+        return raw;
+      } catch (err: any) {
+        const msg = err?.message || String(err);
+        console.warn(`[Gemini Failover] Model ${model} failed (${msg.slice(0, 140)}). Trying next candidate...`);
+        lastError = err;
+        if (
+          msg.includes('429') ||
+          msg.includes('503') ||
+          msg.includes('RESOURCE_EXHAUSTED') ||
+          msg.includes('UNAVAILABLE')
+        ) {
+          sawTransientError = true;
+        }
+      }
+    }
+
+    if (!sawTransientError) {
+      break;
+    }
+    if (pass === 0) {
+      await new Promise((r) => setTimeout(r, 700));
     }
   }
 
@@ -512,6 +529,41 @@ function getCropAnalysisFallback(cropName: string = 'कापूस (Cotton)', 
       : 'Clear weed hosts around the field and ensure good aeration.',
     expertEscalationRecommended: false,
     expertEscalationReason: null,
+    detailedAnalysisParagraphs: isMr
+      ? `**१. खबरदारी व सुरक्षा (Precautions & Safety):**
+फवारणी करताना तोंडावर मास्क व हातात रबरी हातमोजे वापरा. कीटकनाशकात चुकूनही तणनाशक मिसळू नका. दुपारच्या कडक उन्हात (दुपारी १२ ते ३) फवारणी करणे टाळा, फवारणी नेहमी सकाळी ८ ते ११ दरम्यान किंवा संध्याकाळी ४ नंतर शांत हवेत करा. फवारणीनंतर किमान ७ दिवस शेतात काढणी करू नका आणि जनावरांना चरू देऊ नका.
+
+**२. हवामान व जमिनीची स्थिती (Weather & Soil Conditions):**
+ढगाळ हवामान, उच्च आर्द्रता (७०% पेक्षा जास्त) आणि कोरड्या जमिनीची स्थिती यामुळे रसशोषक किडींचा प्रादुर्भाव झपाट्याने वाढतो. फवारणीपूर्वी जमिनीत पुरेसा ओलावा (वाफसा स्थिती) असणे अत्यंत आवश्यक आहे. शेतात पाणी साचले असल्यास त्वरित पाण्याचा निचरा करा, अन्यथा मुळांची वाढ खुंटून झाड किडींना लवकर बळी पडते.
+
+**३. रासायनिक खते व अचूक मात्रा (Chemical Fertilizers & Precise Dosage):**
+पिकाच्या शाकीय वाढीच्या अवस्थेत १९:१९:१९ विद्राव्य खत ५ ग्रॅम प्रति लिटर पाणी (१५ लिटर पंपासाठी ७५ ग्रॅम, एकरी १.५ ते २ किलो) फवारणीतून द्या. सोबत सूक्ष्मअन्नद्रव्ये (चिलेटेड झिंक ०.५ ग्रॅम/लिटर) दिल्यास पानांचा पिवळेपणा दूर होतो. युरिया खताचा अतिरेकी वापर तात्काळ थांबवा. किडी नियंत्रणासाठी ॲसिटामिप्रीड २०% एसपी @ ०.४ ग्रॅम प्रति लिटर पाणी (१५ लिटर पंपाला ६ ग्रॅम, एकरी ६० ते ८० ग्रॅम) प्रमाणे फवारा.
+
+**४. सेंद्रिय व जैविक खत व्यवस्थापन (Organic & Bio-Fertilizing Solutions):**
+एकरी २०० लिटर जिवामृत ठिबकद्वारे किंवा पाण्याच्या पाटातून द्या. पानांवरील किडी नियंत्रणासाठी ५% निंबोळी अर्क (Neem Ark) किंवा १०,००० पीपीएम निम तेल २.५ मिली प्रति लिटर पाण्यात मिसळून संपूर्ण पानांवर व पानाच्या खालच्या भागावर फवारा. शेतात ट्रायकोडर्मा व्हिरिडी (२ किलो प्रति एकर) शेणखतात मिसळून दिल्यास जमिनीतील हानिकारक बुरशी नष्ट होते आणि पिकाची रोगप्रतिकारक शक्ती वाढते.`
+      : isHi
+      ? `**1. सावधानी एवं सुरक्षा (Precautions & Safety):**
+छिड़काव करते समय मास्क और रबर के दस्तानों का प्रयोग करें। कीटनाशक में कभी भी खरपतवारनाशक न मिलाएं। दोपहर की तेज धूप (12 से 3 बजे) में छिड़काव न करें, सुबह 8 से 11 बजे या शाम 4 बजे के बाद छिड़काव करें। छिड़काव के बाद 7 दिनों तक फसल कटाई या पशु चराई न करें।
+
+**2. मौसम एवं मिट्टी की स्थिति (Weather & Soil Conditions):**
+बादल छाए रहने, उच्च आर्द्रता (70% से अधिक) और मिट्टी में नमी के असंतुलन से रस चूसक कीटों का प्रकोप तेजी से बढ़ता है। छिड़काव से पहले खेत में पर्याप्त नमी (वापसा स्थिति) सुनिश्चित करें। जलभराव होने पर जल निकासी तुरंत करें।
+
+**3. रासायनिक उर्वरक एवं सटीक मात्रा (Chemical Fertilizers & Precise Dosage):**
+19:19:19 घुलनशील खाद 5 ग्राम प्रति लीटर पानी (15 लीटर पंप के लिए 75 ग्राम, प्रति एकड़ 1.5 से 2 किग्रा) स्प्रे करें। इसके साथ चिलेटेड जिंक 0.5 ग्राम/लीटर मिलाएं। यूरिया का अत्यधिक प्रयोग तुरंत रोकें। कीट नियंत्रण हेतु एसिटामिप्रिड 20% एसपी @ 0.4 ग्राम प्रति लीटर पानी (15 लीटर पंप के लिए 6 ग्राम) छिड़कें।
+
+**4. जैविक खाद एवं बायो-फर्टिलाइजर प्रबंधन (Organic & Bio-Fertilizing Solutions):**
+प्रति एकड़ 200 लीटर जीवामृत ड्रिप या सिंचाई जल के साथ दें। पत्ती की निचली सतह पर 5% नीम अर्क या 10,000 पीपीएम नीम तेल 2.5 मिली प्रति लीटर पानी में मिलाकर छिड़कें। ट्राइकोडर्मा विरिडी (2 किग्रा प्रति एकड़) सड़ी हुई गोबर की खाद में मिलाकर खेत में डालें।`
+      : `**1. Precautions & Safety:**
+Wear protective gloves and face mask during spraying. Never mix insecticides with weedicides in the same tank. Avoid midday heat (12-3 PM); spray only during calm morning (8-11 AM) or late afternoon hours. Maintain a minimum 7-day pre-harvest waiting interval.
+
+**2. Weather & Soil Conditions:**
+High atmospheric humidity (>70%) paired with fluctuating temperatures accelerates pest resurgence. Ensure optimal soil moisture (Vapasa condition) prior to spraying. Waterlogging must be drained immediately to prevent root suffocation.
+
+**3. Chemical Fertilizers & Precise Dosage:**
+Foliar spray of 19:19:19 water-soluble fertilizer @ 5g per liter water (75g per 15L spray pump, 1.5-2 kg/acre) restores vigor. Pair with Chelated Zinc @ 0.5g/L. Strictly stop heavy urea applications. For pest knockdown, spray Acetamiprid 20% SP @ 0.4g/L (6g per 15L pump, 60-80g/acre).
+
+**4. Organic & Bio-Fertilizing Solutions:**
+Apply 200 liters of Jeevamrut per acre via drip or irrigation channels. Spray 5% neem seed kernel extract (NSKE) or 10,000 ppm neem oil @ 2.5 ml/L targeting leaf undersides. Incorporate Trichoderma viride (2 kg/acre) mixed with well-rotted farmyard manure to fortify root immunity.`,
   };
 }
 
@@ -882,6 +934,8 @@ app.get('/api/health', (req: Request, res: Response) => {
   res.json({
     status: 'ok',
     geminiConfigured: !!process.env.GEMINI_API_KEY,
+    primaryModel: PRIMARY_MODEL,
+    thinkingLevel: ThinkingLevel.LOW,
     timestamp: new Date().toISOString(),
   });
 });
@@ -922,15 +976,16 @@ Farmer & Crop Context:
 - Response Language: ${langName}
 
 CRITICAL AGRONOMIC REQUIREMENTS FOR DETAILED ANALYSIS & ACCURACY:
-1. "detailedAnalysisParagraphs": MUST be a rich, comprehensive, multi-paragraph (3 paragraphs) detailed scientific analysis in ${langName}:
-   - Paragraph 1: Detailed biological breakdown of the pest/disease/deficiency, how it attacks the crop, and symptom characteristics observed.
-   - Paragraph 2: Environmental factors, temperature/humidity triggers, soil conditions, and fertilizer imbalances (e.g., urea overload) exacerbating the issue.
-   - Paragraph 3: Complete step-by-step recovery plan with biological controls, exact per-acre chemical dosages (e.g., grams/ml per 15L pump & per acre), and long-term field management.
+1. "detailedAnalysisParagraphs": MUST be a rich, comprehensive, multi-paragraph detailed scientific analysis in ${langName} formatted strictly with the following 4 bold headings:
+   - **१. खबरदारी व सुरक्षा (Precautions & Safety)**: Clear paragraph detailing protective measures, what NOT to mix (e.g. never mix Calcium Nitrate with Phosphates/Sulfates, never mix weedicides with pesticides), spray timing (early morning or late afternoon, avoid midday 12-3 PM heat), and pre-harvest waiting periods.
+   - **२. हवामान व जमिनीची स्थिती (Weather & Soil Conditions)**: Clear paragraph detailing environmental triggers (cloudiness, relative humidity above 70%, temperature shifts, wind), soil moisture requirement (Vapasa status) before spraying, and proper drainage.
+   - **३. रासायनिक खते व अचूक मात्रा (Chemical Fertilizers & Precise Dosage)**: Clear paragraph with exact per-acre (kg/liters) AND per-15L pump (grams/ml) dosages for corrective fertilizers (e.g. 19:19:19 @ 75g/15L pump, Chelated Zinc @ 0.5g/L), split schedules, and stopping excess urea.
+   - **४. सेंद्रिय व जैविक खत व्यवस्थापन (Organic & Bio-Fertilizing Solutions)**: Clear paragraph covering practical farm-made bio-fertilizers and bio-pesticides (Jeevamrut 200L/acre, Dashparni Ark, Neem oil 10,000 ppm @ 2.5ml/L, Vermicompost, Trichoderma 2kg/acre in FYM), and organic soil microbial revival.
 2. Direct Answers: 1-2 sentence core summary in "directAnswer" and "directAssessment".
 3. Actionable Steps: Provide a numbered practical action list in "stepByStepSteps".
 4. Accurate Agronomic Guidance: Include practical per-acre doses, biological/organic alternatives, irrigation/weather advice, IPM formulation dilutions, tank-mix warnings, and follow-up checks.
 5. Photo Reasoning (if photo attached): State what CAN and CANNOT be concluded from this 2D photo alone.
-6. Tone: Supportive, highly detailed, practical Indian agricultural advice in ${langName}.
+6. Tone: Supportive, fast, highly detailed, practical Indian agricultural advice in ${langName}.
 
 Output STRICT JSON matching:
 {
@@ -942,7 +997,7 @@ Output STRICT JSON matching:
   "confidenceReason": "string in ${langName}",
   "directAnswer": "string (1-2 sentence core diagnosis & remedy in ${langName})",
   "directAssessment": "string in ${langName}",
-  "detailedAnalysisParagraphs": "string (3 rich detailed paragraphs in ${langName})",
+  "detailedAnalysisParagraphs": "string (strictly formatted into 4 bold-headed sections: Precautions, Conditions, Chemical Fertilizers, Organic Fertilization in ${langName})",
   "possibleCauses": [
     { "cause": "string", "likelihood": "HIGH" | "MEDIUM" | "LOW", "explanation": "string in ${langName}" }
   ],
@@ -1001,7 +1056,7 @@ Output STRICT JSON matching:
           parts,
         },
         preferredModel: PRIMARY_MODEL,
-        timeoutMs: 12000,
+        timeoutMs: 15000,
       });
 
       const parsedData = cleanAndParseJson<any>(rawText, fallbackAnalysis);
@@ -1523,19 +1578,22 @@ Farm Memory & Field Context:
 - Farmer's Location: ${farmContext?.location?.village || ''}, ${farmContext?.location?.district || ''}
 
 DIRECTIVES & GUIDELINES:
-1. Long, Comprehensive, and Deeply Practical: Always provide a long, thorough, and highly actionable answer. Never give a short or one-line response.
-2. Step-by-Step Action Plan: Break the solution into clear, numbered steps (१., २., ३....) so the farmer has an exact checklist of what to do right now.
-3. Exact Dosages: State exact quantities per acre AND per 15-liter pump spray tank (e.g., 'इमिडाक्लोप्रिड १७.८% SL - ५ मिली प्रति १५ लिटर पंप (एकरी ५० मिली)').
-4. Organic & Low-Cost Alternatives: Include practical bio/organic options (नीम अर्क, जिवामृत, ताक-हिंग किंवा दशपर्णी अर्क).
-5. Irrigation & Precautions: Detail soil moisture, weather considerations, and chemical mixing prohibitions (what NOT to mix).
-6. Language & Tone: Simple, supportive, respectful farmer language in ${langName}.
-7. Animal / Livestock Care: If the query mentions cattle, cow, buffalo, goat, milk, fever, bloat, feed, or breeding, provide comprehensive veterinary care steps and flag emergency signs clearly.
+1. Fast, Long, Comprehensive, and Deeply Practical: Always provide a thorough, structured, and highly actionable answer. Never give a short or one-line response.
+2. Structured Paragraphs with Bold Headings: For crop, disease, soil, or fertilizer queries, format "detailedExplanation" into 4 distinct, bold-headed paragraphs:
+   - **१. खबरदारी व सुरक्षा (Precautions & Safety)**: Protective measures, safe handling, what NOT to mix (e.g. never mix Calcium Nitrate with DAP/Sulfates, never mix weedicides with pesticides), spray timing, and waiting periods.
+   - **२. हवामान व जमिनीची स्थिती (Weather & Soil Conditions)**: Impact of humidity, temperature, wind, soil moisture requirements before spraying, and field drainage.
+   - **३. रासायनिक खते व अचूक मात्रा (Chemical Fertilizers & Precise Dosage)**: Exact per-acre (kg/L) AND per 15-liter pump spray tank (grams/ml) dosages, split application timings, and urea moderation.
+   - **४. सेंद्रिय व जैविक खत व्यवस्थापन (Organic & Bio-Fertilizing Solutions)**: Practical bio/organic alternatives (Jeevamrut, Dashparni Ark, Neem oil 10,000 ppm, Vermicompost, Trichoderma), application methods, and soil revival.
+3. Step-by-Step Action Plan: Include clear numbered steps (१., २., ३....) so the farmer has an exact checklist of what to do right now.
+4. Exact Dosages: State exact quantities per acre AND per 15-liter pump spray tank.
+5. Language & Tone: Simple, supportive, respectful farmer language in ${langName}.
+6. Animal / Livestock Care: If the query mentions cattle, cow, buffalo, goat, milk, fever, bloat, feed, or breeding, provide comprehensive veterinary care steps and flag emergency signs clearly.
 
 Return STRICT JSON:
 {
   "recognizedIntent": "LIVESTOCK_INQUIRY" | "CROP_DISEASE" | "FERTILIZER_INQUIRY" | "WEATHER_RISK" | "SOIL_QUERY" | "GENERAL_ADVICE",
   "spokenResponse": "string (warm conversational audio-ready answer in ${langName}, 2-3 sentences)",
-  "detailedExplanation": "string (LONG, THOROUGH, COMPREHENSIVE multi-paragraph text with numbered steps, exact per-acre and per-pump dosages, organic alternatives, safety warnings in ${langName})",
+  "detailedExplanation": "string (LONG, THOROUGH, COMPREHENSIVE text strictly organized into bold-headed sections: Precautions, Conditions, Chemical Fertilizers, and Organic Solutions in ${langName})",
   "confidence": "HIGH" | "MODERATE" | "LOW",
   "quickActionButtons": [
     {

@@ -350,6 +350,47 @@ export const CropScannerModal: React.FC<CropScannerModalProps> = ({
         ].filter(Boolean)
       : [];
 
+  const renderFormattedParagraphs = (content: string) => {
+    const sections = content.split(/\n\s*\n/).filter(Boolean);
+    return sections.map((sec, idx) => {
+      const parts = sec.split(/(\*\*.*?\*\*)/g);
+      return (
+        <div key={idx} className="bg-white/95 p-3 rounded-xl border border-stone-200 shadow-2xs leading-relaxed text-stone-800">
+          {parts.map((part, pIdx) => {
+            if (part.startsWith('**') && part.endsWith('**')) {
+              const cleanTitle = part.slice(2, -2);
+              const isPrecaution = cleanTitle.includes('खबरदारी') || cleanTitle.includes('सावधानी') || cleanTitle.includes('Precaution');
+              const isCondition = cleanTitle.includes('हवामान') || cleanTitle.includes('मौसम') || cleanTitle.includes('Condition');
+              const isFertilizer = cleanTitle.includes('रासायनिक') || cleanTitle.includes('उर्वरक') || cleanTitle.includes('Chemical');
+              const isOrganic = cleanTitle.includes('सेंद्रिय') || cleanTitle.includes('जैविक') || cleanTitle.includes('Organic');
+
+              return (
+                <div
+                  key={pIdx}
+                  className={`font-black text-xs mb-1.5 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg ${
+                    isPrecaution
+                      ? 'bg-rose-100 text-rose-950 border border-rose-300'
+                      : isCondition
+                      ? 'bg-blue-100 text-blue-950 border border-blue-300'
+                      : isFertilizer
+                      ? 'bg-amber-100 text-amber-950 border border-amber-300'
+                      : isOrganic
+                      ? 'bg-emerald-100 text-emerald-950 border border-emerald-300'
+                      : 'bg-stone-100 text-stone-900 border border-stone-300'
+                  }`}
+                >
+                  <span>{cleanTitle}</span>
+                </div>
+              );
+            }
+            if (!part.trim()) return null;
+            return <p key={pIdx} className="text-xs text-stone-700 mt-1 leading-relaxed">{part.trim()}</p>;
+          })}
+        </div>
+      );
+    });
+  };
+
   return (
     <div className="fixed inset-0 z-50 bg-stone-900/80 backdrop-blur-sm flex items-center justify-center p-3 overflow-y-auto">
       <div className="bg-stone-50 w-full max-w-2xl rounded-3xl shadow-2xl overflow-hidden border border-stone-200 max-h-[92vh] flex flex-col">
@@ -862,6 +903,31 @@ export const CropScannerModal: React.FC<CropScannerModalProps> = ({
                   <div className="text-xs text-stone-700 leading-relaxed font-medium bg-stone-50 p-3 rounded-xl border border-stone-100">
                     <span className="font-bold text-stone-900">थेट मूल्यांकन: </span>
                     {analysisResult.directAssessment}
+                  </div>
+                )}
+
+                {/* COMPREHENSIVE DETAILED PARAGRAPH ADVISORY (Precautions, Conditions, Fertilizers, Organic) */}
+                {analysisResult.detailedAnalysisParagraphs && (
+                  <div className="bg-linear-to-br from-emerald-50/70 via-stone-50 to-amber-50/60 p-4 rounded-2xl border-2 border-emerald-300 shadow-xs space-y-3">
+                    <div className="flex items-center justify-between border-b border-emerald-200/90 pb-2.5">
+                      <div className="text-xs font-black uppercase text-emerald-950 flex items-center gap-1.5 tracking-wide">
+                        <Sparkles className="w-4 h-4 text-emerald-600" />
+                        <span>तपशीलवार कृषी सल्ला व व्यवस्थापन (Detailed Paragraph Advisory)</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => SpeechService.speak(analysisResult.detailedAnalysisParagraphs || '', language)}
+                        className="px-2.5 py-1 bg-white hover:bg-emerald-50 text-emerald-800 border border-emerald-300 rounded-lg text-xs font-bold flex items-center gap-1 shadow-2xs cursor-pointer transition-transform active:scale-95"
+                        title="संपूर्ण सल्ला ऐका"
+                      >
+                        <Volume2 className="w-3.5 h-3.5" />
+                        <span>सल्ला ऐका</span>
+                      </button>
+                    </div>
+
+                    <div className="space-y-2.5">
+                      {renderFormattedParagraphs(analysisResult.detailedAnalysisParagraphs)}
+                    </div>
                   </div>
                 )}
 

@@ -317,10 +317,51 @@ export const VoiceAssistantModal: React.FC<VoiceAssistantModalProps> = ({
                 )}
                 <div className="space-y-1.5">
                   {msg.text.split('\n').map((line, lIdx) => {
-                    const isStep = /^[0-9१२३४५६७८९]+\.\s*/.test(line.trim());
+                    const trimmed = line.trim();
+                    if (!trimmed) {
+                      return <div key={lIdx} className="h-1" />;
+                    }
+
+                    // Check for bold header: e.g. **१. खबरदारी व सुरक्षा...**
+                    if (trimmed.startsWith('**') && trimmed.includes('**')) {
+                      const match = trimmed.match(/\*\*(.*?)\*\*/);
+                      if (match) {
+                        const title = match[1];
+                        const remainder = trimmed.replace(/\*\*.*?\*\*/, '').trim();
+                        const isPrecaution = title.includes('खबरदारी') || title.includes('सावधानी') || title.includes('Precaution');
+                        const isCondition = title.includes('हवामान') || title.includes('मौसम') || title.includes('Condition');
+                        const isFertilizer = title.includes('रासायनिक') || title.includes('उर्वरक') || title.includes('Chemical');
+                        const isOrganic = title.includes('सेंद्रिय') || title.includes('जैविक') || title.includes('Organic');
+
+                        return (
+                          <div key={lIdx} className="pt-1.5">
+                            <span
+                              className={`font-black text-[11px] inline-flex items-center gap-1 px-2 py-0.5 rounded-md ${
+                                isPrecaution
+                                  ? 'bg-rose-100 text-rose-950 border border-rose-300'
+                                  : isCondition
+                                  ? 'bg-blue-100 text-blue-950 border border-blue-300'
+                                  : isFertilizer
+                                  ? 'bg-amber-100 text-amber-950 border border-amber-300'
+                                  : isOrganic
+                                  ? 'bg-emerald-100 text-emerald-950 border border-emerald-300'
+                                  : 'bg-stone-100 text-stone-900 border border-stone-300'
+                              }`}
+                            >
+                              {title}
+                            </span>
+                            {remainder && (
+                              <p className="text-xs text-stone-800 mt-1 leading-relaxed">{remainder}</p>
+                            )}
+                          </div>
+                        );
+                      }
+                    }
+
+                    const isStep = /^[0-9१२३४५६७८९]+\.\s*/.test(trimmed);
                     if (isStep) {
-                      const numberPrefix = line.match(/^[0-9१२३४५६७८९]+\./)?.[0] || '';
-                      const stepContent = line.replace(/^[0-9१२३४५६७८९]+\.\s*/, '');
+                      const numberPrefix = trimmed.match(/^[0-9१२३४५६७८९]+\./)?.[0] || '';
+                      const stepContent = trimmed.replace(/^[0-9१२३४५६७८९]+\.\s*/, '');
                       return (
                         <div key={lIdx} className="flex items-start gap-1.5 py-0.5 font-medium text-stone-800">
                           <span className="font-extrabold text-blue-700 bg-blue-50 px-1.5 py-0.5 rounded text-[11px] shrink-0">
