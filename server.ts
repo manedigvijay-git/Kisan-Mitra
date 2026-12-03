@@ -30,13 +30,15 @@ function getGemini(): GoogleGenAI | null {
   return geminiClient;
 }
 
-// Latest everyday Gemini model (gemini-4-hydrogen) at low thinking level for fast, reliable answers
-// Immediately fails over to gemini-3.1-flash-lite (also at ThinkingLevel.LOW) on transient 503/429 spikes
+// Gemini 4 everyday/daily Flash model (gemini-4-hydrogen) & lowest-latency Flash Lite model (gemini-3.1-flash-lite)
+// Uses lowest valid thinking settings per model (ThinkingLevel.LOW on gemini-4-hydrogen, ThinkingLevel.MINIMAL on gemini-3.1-flash-lite)
 const PRIMARY_MODEL = 'gemini-4-hydrogen';
 const CANDIDATE_MODELS = [
   'gemini-4-hydrogen',
   'gemini-3.1-flash-lite',
 ];
+const MODEL_COOLDOWN_MS = 60_000;
+const modelCooldownUntil: Record<string, number> = {};
 
 interface GeminiInvocationOptions {
   contents: any;
@@ -44,11 +46,30 @@ interface GeminiInvocationOptions {
   timeoutMs?: number;
 }
 
+function isTransientDemandError(msg: string): boolean {
+  return (
+    msg.includes('429') ||
+    msg.includes('503') ||
+    msg.includes('RESOURCE_EXHAUSTED') ||
+    msg.includes('UNAVAILABLE') ||
+    msg.includes('timed out')
+  );
+}
+
+function getLowestThinkingLevelForModel(model: string): ThinkingLevel {
+  // gemini-3.1-flash-lite supports ThinkingLevel.MINIMAL (no thinking overhead, fastest response)
+  // gemini-4-hydrogen supports ThinkingLevel.LOW as its lowest latency setting
+  if (model.includes('flash-lite')) {
+    return ThinkingLevel.MINIMAL;
+  }
+  return ThinkingLevel.LOW;
+}
+
 async function callModelWithTimeout(
   ai: GoogleGenAI,
   model: string,
   contents: any,
-  timeoutMs = 15000
+  timeoutMs = 9500
 ): Promise<string> {
   let timer: NodeJS.Timeout;
   const timeoutPromise = new Promise<never>((_, reject) => {
@@ -57,6 +78,8 @@ async function callModelWithTimeout(
     }, timeoutMs);
   });
 
+  const thinkingLevel = getLowestThinkingLevelForModel(model);
+
   try {
     const responsePromise = ai.models.generateContent({
       model,
@@ -64,7 +87,7 @@ async function callModelWithTimeout(
       config: {
         responseMimeType: 'application/json',
         thinkingConfig: {
-          thinkingLevel: ThinkingLevel.LOW,
+          thinkingLevel,
         },
       },
     });
@@ -84,18 +107,22 @@ async function callGeminiWithFallback(
   options: GeminiInvocationOptions
 ): Promise<string> {
   const preferred = options.preferredModel || PRIMARY_MODEL;
-  const modelsToTry = Array.from(new Set([preferred, ...CANDIDATE_MODELS]));
+  const allModels = Array.from(new Set([preferred, ...CANDIDATE_MODELS]));
+  const now = Date.now();
+
+  // Prefer models not currently cooling down from a 503/429 spike, then try cooled-down ones last
+  const readyModels = allModels.filter((m) => (modelCooldownUntil[m] || 0) <= now);
+  const coolingModels = allModels.filter((m) => (modelCooldownUntil[m] || 0) > now);
+  const orderedModels = [...readyModels, ...coolingModels];
 
   let lastError: any = null;
   const startTime = Date.now();
-  const perModelTimeout = options.timeoutMs || 15000;
+  const perModelTimeout = options.timeoutMs || 9500;
 
-  // Pass 1: try primary model, immediately fail over to backup on error/503/429
-  // Pass 2: if all models hit transient 503/429 spikes, retry once after brief backoff
   for (let pass = 0; pass < 2; pass++) {
     let sawTransientError = false;
 
-    for (const model of modelsToTry) {
+    for (const model of orderedModels) {
       try {
         const raw = await callModelWithTimeout(
           ai,
@@ -103,19 +130,19 @@ async function callGeminiWithFallback(
           options.contents,
           perModelTimeout
         );
+        // Clear any prior cooldown on success
+        delete modelCooldownUntil[model];
         console.log(`[Gemini] Answer generated via ${model} (ThinkingLevel.LOW) in ${Date.now() - startTime}ms`);
         return raw;
       } catch (err: any) {
         const msg = err?.message || String(err);
-        console.warn(`[Gemini Failover] Model ${model} failed (${msg.slice(0, 140)}). Trying next candidate...`);
         lastError = err;
-        if (
-          msg.includes('429') ||
-          msg.includes('503') ||
-          msg.includes('RESOURCE_EXHAUSTED') ||
-          msg.includes('UNAVAILABLE')
-        ) {
+        if (isTransientDemandError(msg)) {
           sawTransientError = true;
+          modelCooldownUntil[model] = Date.now() + MODEL_COOLDOWN_MS;
+          console.log(`[Gemini] ${model} temporarily busy; switching to fallback model.`);
+        } else {
+          console.log(`[Gemini] ${model} unavailable (${msg.slice(0, 100)}); trying fallback model.`);
         }
       }
     }
@@ -279,12 +306,48 @@ function getSoilReportFallback(values: {
   };
 }
 
-function getCropAnalysisFallback(cropName: string = 'कापूस (Cotton)', language: string = 'mr') {
+function autoDetectCropFromText(rawHint: string = '', notes: string = '', language: string = 'mr'): string {
   const isMr = language !== 'hi' && language !== 'en';
   const isHi = language === 'hi';
+  const combined = `${rawHint} ${notes}`.toLowerCase();
+
+  const cropMatchers: { keywords: string[]; mr: string; hi: string; en: string }[] = [
+    { keywords: ['tomato', 'टोमॅटो', 'टमाटर'], mr: 'टोमॅटो (Tomato)', hi: 'टमाटर (Tomato)', en: 'Tomato' },
+    { keywords: ['onion', 'कांदा', 'प्याज'], mr: 'कांदा (Onion)', hi: 'प्याज (Onion)', en: 'Onion' },
+    { keywords: ['soybean', 'soya', 'सोयाबीन'], mr: 'सोयाबीन (Soybean)', hi: 'सोयाबीन (Soybean)', en: 'Soybean' },
+    { keywords: ['cotton', 'कापूस', 'कपास'], mr: 'कापूस (Cotton)', hi: 'कपास (Cotton)', en: 'Cotton' },
+    { keywords: ['wheat', 'गहू', 'गेहूं', 'गेहूँ'], mr: 'गहू (Wheat)', hi: 'गेहूँ (Wheat)', en: 'Wheat' },
+    { keywords: ['sugarcane', 'ऊस', 'गन्ना'], mr: 'ऊस (Sugarcane)', hi: 'गन्ना (Sugarcane)', en: 'Sugarcane' },
+    { keywords: ['chili', 'chilli', 'मिरची', 'मिर्च'], mr: 'मिरची (Chili)', hi: 'मिर्च (Chili)', en: 'Chili' },
+    { keywords: ['pomegranate', 'डाळिंब', 'अनार'], mr: 'डाळिंब (Pomegranate)', hi: 'अनार (Pomegranate)', en: 'Pomegranate' },
+    { keywords: ['grape', 'द्राक्ष', 'अंगूर'], mr: 'द्राक्ष (Grapes)', hi: 'अंगूर (Grapes)', en: 'Grapes' },
+    { keywords: ['maize', 'corn', 'मका', 'मक्का'], mr: 'मका (Maize)', hi: 'मक्का (Maize)', en: 'Maize' },
+    { keywords: ['rice', 'paddy', 'भात', 'धान', 'तांदूळ'], mr: 'भात / धान (Rice)', hi: 'धान (Rice)', en: 'Rice (Paddy)' },
+    { keywords: ['chickpea', 'gram', 'हरभरा', 'चना'], mr: 'हरभरा (Chickpea)', hi: 'चना (Chickpea)', en: 'Chickpea (Gram)' },
+    { keywords: ['potato', 'बटाटा', 'आलू'], mr: 'बटाटा (Potato)', hi: 'आलू (Potato)', en: 'Potato' },
+    { keywords: ['banana', 'केळी', 'केला'], mr: 'केळी (Banana)', hi: 'केला (Banana)', en: 'Banana' },
+    { keywords: ['tur', 'pigeonpea', 'तूर', 'अरहर'], mr: 'तूर (Pigeonpea)', hi: 'अरहर (Pigeonpea)', en: 'Pigeonpea' },
+  ];
+
+  for (const item of cropMatchers) {
+    if (item.keywords.some((k) => combined.includes(k))) {
+      return isMr ? item.mr : isHi ? item.hi : item.en;
+    }
+  }
+
+  if (rawHint && !rawHint.toLowerCase().includes('auto')) {
+    return rawHint;
+  }
+  return isMr ? 'कापूस (Cotton)' : isHi ? 'कपास (Cotton)' : 'Cotton';
+}
+
+function getCropAnalysisFallback(cropName: string = '', language: string = 'mr', notes: string = '') {
+  const isMr = language !== 'hi' && language !== 'en';
+  const isHi = language === 'hi';
+  const resolvedCrop = autoDetectCropFromText(cropName, notes, language);
 
   return {
-    identifiedCrop: cropName,
+    identifiedCrop: resolvedCrop,
     issueNameLocal: isMr ? 'रसशोषक किडींचा प्रादुर्भाव (थ्रिप्स व तुडतुडे)' : isHi ? 'रस चूसक कीट प्रकोप (थ्रिप्स व माहू)' : 'Sucking Pest Infestation (Thrips & Jassids)',
     issueNameScientific: 'Thrips tabaci & Amrasca biguttula',
     category: 'pest' as const,
@@ -529,6 +592,26 @@ function getCropAnalysisFallback(cropName: string = 'कापूस (Cotton)', 
       : 'Clear weed hosts around the field and ensure good aeration.',
     expertEscalationRecommended: false,
     expertEscalationReason: null,
+    whatHappenedToPlant: isMr
+      ? `तुमच्या ${cropName} पिकावर रसशोषक किडींचा (थ्रिप्स व तुडतुडे) प्रादुर्भाव झाला आहे. या सूक्ष्म किडी पानांच्या खालच्या बाजूने रस शोषून घेतात, ज्यामुळे पाने वरच्या बाजूला वाटीसारखी वळतात, कडा पिवळ्या-तपकिरी पडतात आणि झाडाची वाढ खुंटते. ढगाळ हवामान, जास्त आर्द्रता किंवा युरियाचा अतिरिक्त वापर यामुळे हा प्रादुर्भाव वेगाने वाढतो.`
+      : isHi
+      ? `आपकी ${cropName} फसल पर रस चूसक कीटों (थ्रिप्स और माहू) का प्रकोप हुआ है। ये छोटे कीट पत्तियों की निचली सतह से रस चूस लेते हैं, जिससे पत्तियाँ ऊपर की ओर मुड़ने लगती हैं, किनारे पीले-भूरे पड़ जाते हैं और पौधे की बढ़वार रुक जाती है। बादल छाए रहने, उच्च नमी या अधिक यूरिया के प्रयोग से यह समस्या तेजी से फैलती है।`
+      : `Your ${cropName} plant is affected by a sucking pest infestation (thrips and jassids). These tiny insects pierce the underside of young leaves and suck plant sap, causing upward leaf curling, yellowing or browning along margins, and stunted shoot growth. Warm, humid, or cloudy weather and excess nitrogen fertilization accelerate their multiplication.`,
+    solutionOrganic: isMr
+      ? `शेतात एकरी १० पिवळे व १० निळे चिकट सापळे पिकाच्या उंचीवर लावा. ५% निंबोळी अर्क (NSKE) किंवा १०,००० पीपीएम निम तेल २.५ मिली प्रति लिटर पाणी (१५ लिटर पंपाला ३५–४० मिली) पानांच्या खालच्या बाजूवर चांगले फवारा. सोबत एकरी २०० लिटर जिवामृत पाण्यातून द्या आणि जमिनीत ट्रायकोडर्मा व्हिरिडी (२ किलो/एकर) शेणखतात मिसळून वापरल्यास झाडाची रोगप्रतिकारक शक्ती मजबूत होते.`
+      : isHi
+      ? `खेत में प्रति एकड़ 10 पीले और 10 नीले चिपचिपे ट्रैप फसल की ऊँचाई पर लगाएँ। 5% नीम अर्क (NSKE) या 10,000 पीपीएम नीम तेल 2.5 मिली प्रति लीटर पानी (15 लीटर पंप में 35–40 मिली) पत्तियों की निचली सतह पर अच्छी तरह छिड़कें। सिंचाई के साथ 200 लीटर जीवामृत प्रति एकड़ दें और सड़ी गोबर खाद में 2 किग्रा ट्राइकोडर्मा मिलाकर डालें।`
+      : `Install 10 yellow and 10 blue sticky traps per acre at canopy height. Spray 5% Neem Seed Kernel Extract (NSKE) or 10,000 ppm neem oil at 2.5 ml per liter of water (35–40 ml per 15L pump), thoroughly coating the underside of leaves. Apply 200 L/acre of Jeevamrut through irrigation and enrich soil with Trichoderma viride (2 kg/acre) mixed with farmyard manure to strengthen plant immunity.`,
+    solutionInorganic: isMr
+      ? `प्रादुर्भाव तीव्र असल्यास ॲसिटामिप्रीड २०% एसपी @ ०.४ ग्रॅम प्रति लिटर पाणी (१५ लिटर पंपाला ६ ग्रॅम, एकरी ६०–८० ग्रॅम) किंवा थायामेथोक्साम २५% डब्ल्यूजी @ ०.३ ग्रॅम प्रति लिटर पाणी (१५ लिटर पंपाला ४.५ ग्रॅम) सकाळी किंवा संध्याकाळी फवारा. पिकाच्या पुनर्वाढीसाठी १९:१९:१९ विद्राव्य खत ५ ग्रॅम प्रति लिटर पाणी (७५ ग्रॅम/१५ लिटर पंप) स्वतंत्रपणे फवारा आणि युरियाचा अतिरिक्त वापर तात्काळ थांबवा. फवारणीनंतर किमान ७–१४ दिवस प्रतीक्षा कालावधी पाळा.`
+      : isHi
+      ? `प्रकोप अधिक होने पर एसिटामिप्रिड 20% एसपी @ 0.4 ग्राम प्रति लीटर पानी (15 लीटर पंप में 6 ग्राम, प्रति एकड़ 60–80 ग्राम) या थायमेथोक्सम 25% डब्ल्यूजी @ 0.3 ग्राम प्रति लीटर (15 लीटर पंप में 4.5 ग्राम) सुबह या शाम छिड़कें। पौधे की तेजी से रिकवरी के लिए 19:19:19 घुलनशील खाद 5 ग्राम प्रति लीटर पानी (75 ग्राम/15 लीटर पंप) अलग से छिड़कें और अतिरिक्त यूरिया तुरंत रोकें। छिड़काव के बाद 7–14 दिन का प्रतीक्षा अंतराल रखें।`
+      : `For severe infestation, spray Acetamiprid 20% SP @ 0.4 g/L (6 g per 15L pump; 60–80 g/acre) or Thiamethoxam 25% WG @ 0.3 g/L (4.5 g per 15L pump) during calm morning or evening hours. To restore leaf vigor, apply a separate foliar spray of 19:19:19 water-soluble fertilizer @ 5 g/L (75 g per 15L pump) and immediately pause heavy urea dressings. Observe a 7–14 day pre-harvest waiting interval.`,
+    solutionDomestic: isMr
+      ? `घरगुती व कमी खर्चाच्या उपायासाठी २ लिटर आंबट ताकामध्ये १० ग्रॅम हिंग मिसळून १५ लिटर पाण्यातून फवारणी करा, यामुळे रसशोषक किडी व बुरशी दोन्हीवर चांगला आळा बसतो. याशिवाय १०० ग्रॅम लसूण, ५० ग्रॅम हिरवी मिरची व ५० ग्रॅम आले वाटून रात्रभर १ लिटर पाण्यात भिजवा, सकाळी गाळून १५ लिटर पाण्यात १ चमचा सौम्य साबणाचे पाणी मिसळून पानांच्या खालच्या बाजूवर फवारा. पहाटे दव असताना पानांवर चुलीची चाळलेली राख हलकीशी भुरभुरल्यासही किडींचा प्रादुर्भाव कमी होतो.`
+      : isHi
+      ? `घरेलू और कम खर्च के उपाय के लिए 2 लीटर खट्टी छाछ में 10 ग्राम हींग मिलाकर 15 लीटर पानी में छिड़काव करें; इससे रस चूसक कीट और फफूंद दोनों नियंत्रित होते हैं। इसके अलावा 100 ग्राम लहसुन, 50 ग्राम हरी मिर्च और 50 ग्राम अदरक पीसकर रातभर 1 लीटर पानी में भिगोएँ, सुबह छानकर 15 लीटर पानी में 1 चम्मच हल्का साबुन घोलकर पत्तियों के नीचे छिड़कें। सुबह ओस के समय छनी हुई चूल्हे की राख हल्के से बुरकने से भी कीट दूर भागते हैं।`
+      : `For an effective low-cost home remedy, mix 2 liters of fermented sour buttermilk with 10 g of asafoetida (hing) in 15 liters of water and spray thoroughly to repel pests and suppress fungal stress. Alternatively, crush 100 g garlic, 50 g green chili, and 50 g ginger, soak overnight in 1 liter of water, strain, dilute into 15 liters of water with 1 teaspoon of mild liquid soap, and spray the leaf undersides. Lightly dusting sieved wood ash during early morning dew also deters soft-bodied pests.`,
     detailedAnalysisParagraphs: isMr
       ? `**१. खबरदारी व सुरक्षा (Precautions & Safety):**
 फवारणी करताना तोंडावर मास्क व हातात रबरी हातमोजे वापरा. कीटकनाशकात चुकूनही तणनाशक मिसळू नका. दुपारच्या कडक उन्हात (दुपारी १२ ते ३) फवारणी करणे टाळा, फवारणी नेहमी सकाळी ८ ते ११ दरम्यान किंवा संध्याकाळी ४ नंतर शांत हवेत करा. फवारणीनंतर किमान ७ दिवस शेतात काढणी करू नका आणि जनावरांना चरू देऊ नका.
@@ -940,13 +1023,27 @@ app.get('/api/health', (req: Request, res: Response) => {
   });
 });
 
-// 1. CROP IMAGE ANALYSIS ENDPOINT
+// 1. CROP IMAGE ANALYSIS ENDPOINT (WITH AUTOMATIC CROP DETECTION)
 app.post('/api/crop/analyze', async (req: Request, res: Response) => {
   try {
-    const { imageBase64, mimeType, cropName, cropStage, partType, language = 'mr', userNotes, symptomsText, acreage, soilType } = req.body;
+    const {
+      imageBase64,
+      mimeType,
+      cropName,
+      fieldCropHint,
+      autoDetectCrop = true,
+      cropStage,
+      partType,
+      language = 'mr',
+      userNotes,
+      symptomsText,
+      acreage,
+      soilType,
+    } = req.body;
     const effectiveNotes = symptomsText || userNotes || '';
+    const explicitCrop = autoDetectCrop ? (cropName || '') : (cropName || fieldCropHint || '');
 
-    const fallbackAnalysis = getCropAnalysisFallback(cropName, language);
+    const fallbackAnalysis = getCropAnalysisFallback(explicitCrop || fieldCropHint || '', language, effectiveNotes);
 
     if (!imageBase64 && !effectiveNotes.trim()) {
       return res.status(400).json({ error: 'Image base64 data or symptoms description is required' });
@@ -966,35 +1063,48 @@ app.post('/api/crop/analyze', async (req: Request, res: Response) => {
     const prompt = `You are an expert Indian agricultural scientist (ICAR / KVK).
 Analyze this crop condition for an Indian farmer based on ${imageBase64 ? 'the provided photo and ' : ''}symptoms described.
 
+AUTO-DETECT CROP REQUIREMENT:
+- You MUST automatically detect and identify the exact crop species ("identifiedCrop") directly from ${imageBase64 ? 'the visual botanical features in the uploaded photo (leaf morphology, venation, fruit/stem/flower structure) and ' : ''}the symptom description.
+- Format "identifiedCrop" in ${langName} (with English name in parentheses when ${langName} is Marathi or Hindi, e.g., "टोमॅटो (Tomato)", "कांदा (Onion)", "सोयाबीन (Soybean)", "कापूस (Cotton)").
+- ${explicitCrop ? `Farmer specified crop hint: "${explicitCrop}" (verify against photo/symptoms and override if the photo clearly shows a different plant).` : `Auto-detect mode is ACTIVE.${fieldCropHint ? ` (Note: Farmer's field profile mentions "${fieldCropHint}", but DO NOT blindly use it if the photo or symptoms indicate a different crop — always detect the true crop from the photo/symptoms first!)` : ''}`}
+
 Farmer & Crop Context:
-- Crop: ${cropName || 'Not specified (identify from photo/symptoms)'}
-- Growth Stage: ${cropStage || 'Not specified'}
-- Plant Part: ${partType || 'Leaf/Plant'}
+- Growth Stage: ${cropStage || 'Auto-detect from plant appearance or assume Vegetative'}
+- Plant Part Inspected: ${partType || 'Leaf/Plant'}
 - Field Acreage: ${acreage ? `${acreage} acres` : 'Not specified'}
 - Soil Type: ${soilType || 'Not specified'}
 - Farmer's Symptoms / Notes: ${effectiveNotes || 'None'}
 - Response Language: ${langName}
 
 CRITICAL AGRONOMIC REQUIREMENTS FOR DETAILED ANALYSIS & ACCURACY:
-1. "detailedAnalysisParagraphs": MUST be a rich, comprehensive, multi-paragraph detailed scientific analysis in ${langName} formatted strictly with the following 4 bold headings:
-   - **१. खबरदारी व सुरक्षा (Precautions & Safety)**: Clear paragraph detailing protective measures, what NOT to mix (e.g. never mix Calcium Nitrate with Phosphates/Sulfates, never mix weedicides with pesticides), spray timing (early morning or late afternoon, avoid midday 12-3 PM heat), and pre-harvest waiting periods.
-   - **२. हवामान व जमिनीची स्थिती (Weather & Soil Conditions)**: Clear paragraph detailing environmental triggers (cloudiness, relative humidity above 70%, temperature shifts, wind), soil moisture requirement (Vapasa status) before spraying, and proper drainage.
-   - **३. रासायनिक खते व अचूक मात्रा (Chemical Fertilizers & Precise Dosage)**: Clear paragraph with exact per-acre (kg/liters) AND per-15L pump (grams/ml) dosages for corrective fertilizers (e.g. 19:19:19 @ 75g/15L pump, Chelated Zinc @ 0.5g/L), split schedules, and stopping excess urea.
-   - **४. सेंद्रिय व जैविक खत व्यवस्थापन (Organic & Bio-Fertilizing Solutions)**: Clear paragraph covering practical farm-made bio-fertilizers and bio-pesticides (Jeevamrut 200L/acre, Dashparni Ark, Neem oil 10,000 ppm @ 2.5ml/L, Vermicompost, Trichoderma 2kg/acre in FYM), and organic soil microbial revival.
-2. Direct Answers: 1-2 sentence core summary in "directAnswer" and "directAssessment".
-3. Actionable Steps: Provide a numbered practical action list in "stepByStepSteps".
-4. Accurate Agronomic Guidance: Include practical per-acre doses, biological/organic alternatives, irrigation/weather advice, IPM formulation dilutions, tank-mix warnings, and follow-up checks.
-5. Photo Reasoning (if photo attached): State what CAN and CANNOT be concluded from this 2D photo alone.
-6. Tone: Supportive, fast, highly detailed, practical Indian agricultural advice in ${langName}.
+1. FIRST EXPLAIN WHAT HAPPENED TO THE PLANT ("whatHappenedToPlant"):
+   - Start by naming the auto-detected crop ("identifiedCrop") and write a clear, detailed paragraph in ${langName} explaining exactly what happened to the plant (the exact disease, pest, or nutrient deficiency, how it affects the leaves/stem/roots, why it occurred, and what visible signs confirm it).
+2. THEN PROVIDE SOLUTIONS IN THREE DISTINCT WAYS (all in ${langName}, each as a rich, practical paragraph with exact measurements):
+   - "solutionOrganic" (Organic Way / सेंद्रिय उपाय): Certified organic and biological remedies (e.g., 5% NSKE / 10,000 ppm neem oil, Trichoderma viride, Pseudomonas fluorescens, Beauveria bassiana, Jeevamrut, vermicompost, sticky/pheromone traps) with exact per-liter / per-15L pump / per-acre dosages.
+   - "solutionInorganic" (Inorganic / Chemical Way / रासायनिक उपाय): Exact chemical fungicides, insecticides, or corrective water-soluble fertilizers (e.g., 19:19:19, Chelated Zinc, specific active ingredients) with exact per-liter, per-15L pump, and per-acre dosages, spray timing, and pre-harvest waiting period.
+   - "solutionDomestic" (Domestic / Home Remedy Way / घरगुती उपाय): Practical, safe, low-cost household/farm-home remedies a farmer can prepare at home using kitchen/farm ingredients (e.g., sour buttermilk + asafoetida/hing, garlic-ginger-chili extract + mild soap water, sieved wood ash dusting, baking soda spray, cow urine + neem leaf decoction, turmeric paste) with exact household measurements and clear preparation steps.
+3. "detailedAnalysisParagraphs": Rich 4-section analysis in ${langName} formatted with these 4 bold headings:
+   - **१. खबरदारी व सुरक्षा (Precautions & Safety)**: Protective gear, tank-mix prohibitions (never mix Calcium Nitrate with Phosphates/Sulfates; never mix weedicides with pesticides), spray timing, and waiting periods.
+   - **२. हवामान व जमिनीची स्थिती (Weather & Soil Conditions)**: Temperature, humidity, rainfall, Vapasa soil moisture, and drainage.
+   - **३. रासायनिक खते व अचूक मात्रा (Chemical Fertilizers & Precise Dosage)**: Per-acre & per-15L pump fertilizer dosages and split schedule.
+   - **४. सेंद्रिय व जैविक खत व्यवस्थापन (Organic & Bio-Fertilizing Solutions)**: Jeevamrut, Dashparni Ark, vermicompost, Trichoderma, and soil health revival.
+4. Direct Answers: 1-2 sentence core summary in "directAnswer" and "directAssessment".
+5. Actionable Steps: Provide a numbered practical action list in "stepByStepSteps".
+6. Photo Reasoning (if photo attached): State what CAN and CANNOT be concluded from this 2D photo alone.
+7. Tone: Supportive, fast, highly detailed, practical Indian agricultural advice in ${langName}.
 
 Output STRICT JSON matching:
 {
-  "identifiedCrop": "string",
+  "identifiedCrop": "string (auto-detected crop name in ${langName})",
   "issueNameLocal": "string (in ${langName})",
   "issueNameScientific": "string (English common + scientific name)",
   "category": "pest" | "disease" | "deficiency" | "environmental" | "healthy" | "uncertain",
   "confidenceScore": number (0 to 100),
   "confidenceReason": "string in ${langName}",
+  "whatHappenedToPlant": "string (clear detailed paragraph explaining what happened to the auto-detected plant in ${langName})",
+  "solutionOrganic": "string (detailed organic & bio-control solution paragraph with exact doses in ${langName})",
+  "solutionInorganic": "string (detailed inorganic/chemical pesticide & fertilizer solution paragraph with exact doses & waiting period in ${langName})",
+  "solutionDomestic": "string (detailed domestic/home-remedy solution paragraph using household/farm ingredients with exact measurements in ${langName})",
   "directAnswer": "string (1-2 sentence core diagnosis & remedy in ${langName})",
   "directAssessment": "string in ${langName}",
   "detailedAnalysisParagraphs": "string (strictly formatted into 4 bold-headed sections: Precautions, Conditions, Chemical Fertilizers, Organic Fertilization in ${langName})",
@@ -1056,7 +1166,7 @@ Output STRICT JSON matching:
           parts,
         },
         preferredModel: PRIMARY_MODEL,
-        timeoutMs: 15000,
+        timeoutMs: 9500,
       });
 
       const parsedData = cleanAndParseJson<any>(rawText, fallbackAnalysis);
@@ -1065,8 +1175,28 @@ Output STRICT JSON matching:
       const normalizedAnalysis = {
         ...fallbackAnalysis,
         ...parsedData,
-        directAnswer: parsedData.directAnswer || parsedData.directAssessment || fallbackAnalysis.directAnswer,
-        directAssessment: parsedData.directAssessment || parsedData.directAnswer || fallbackAnalysis.directAssessment,
+        identifiedCrop: parsedData.identifiedCrop || fallbackAnalysis.identifiedCrop,
+        whatHappenedToPlant:
+          parsedData.whatHappenedToPlant ||
+          parsedData.directAssessment ||
+          parsedData.directAnswer ||
+          fallbackAnalysis.whatHappenedToPlant,
+        solutionOrganic:
+          parsedData.solutionOrganic ||
+          (Array.isArray(parsedData.organicAlternatives) && parsedData.organicAlternatives.length
+            ? parsedData.organicAlternatives.join(' ')
+            : fallbackAnalysis.solutionOrganic),
+        solutionInorganic:
+          parsedData.solutionInorganic ||
+          (Array.isArray(parsedData.pestDiseaseManagement?.chemicalFormulations) &&
+          parsedData.pestDiseaseManagement.chemicalFormulations.length
+            ? parsedData.pestDiseaseManagement.chemicalFormulations
+                .map((c: any) => `${c.name}: ${c.dosage}${c.waitingPeriod ? ` (${c.waitingPeriod})` : ''}`)
+                .join('. ')
+            : fallbackAnalysis.solutionInorganic),
+        solutionDomestic: parsedData.solutionDomestic || fallbackAnalysis.solutionDomestic,
+        directAnswer: parsedData.directAnswer || parsedData.whatHappenedToPlant || parsedData.directAssessment || fallbackAnalysis.directAnswer,
+        directAssessment: parsedData.directAssessment || parsedData.whatHappenedToPlant || parsedData.directAnswer || fallbackAnalysis.directAssessment,
         immediateAction: parsedData.immediateAction || parsedData.immediateActions?.[0] || fallbackAnalysis.immediateAction,
         immediateActions: parsedData.immediateActions?.length ? parsedData.immediateActions : (parsedData.immediateAction ? [parsedData.immediateAction] : fallbackAnalysis.immediateActions),
         stepByStepSteps: parsedData.stepByStepSteps?.length ? parsedData.stepByStepSteps : fallbackAnalysis.stepByStepSteps,

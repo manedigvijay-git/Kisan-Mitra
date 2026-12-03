@@ -142,6 +142,10 @@ export interface CropAnalysisResult {
   questionsForFarmer: string[];
   expertEscalationRecommended: boolean;
   directAnswer?: string;
+  whatHappenedToPlant?: string;
+  solutionOrganic?: string;
+  solutionInorganic?: string;
+  solutionDomestic?: string;
   detailedAnalysisParagraphs?: string;
   stepByStepSteps?: string[];
   recommendedScanReason?: string | null;

@@ -23,6 +23,7 @@ import {
   Sprout,
   ShieldCheck,
   Info,
+  Home,
 } from 'lucide-react';
 import { Language, CropAnalysisResult, FarmerProfile, Field } from '../types';
 import { translations } from '../locales/translations';
@@ -77,6 +78,14 @@ export const CropScannerModal: React.FC<CropScannerModalProps> = ({
   const [isReadingFile, setIsReadingFile] = useState(false);
 
   const [selectedPart, setSelectedPart] = useState<'leaf' | 'fruit' | 'stem' | 'plant' | 'soil'>('leaf');
+  const [autoDetectCrop, setAutoDetectCrop] = useState<boolean>(true);
+  const [sampleCropHint, setSampleCropHint] = useState<string>(() => {
+    if (initialSampleId) {
+      const found = SAMPLE_CROP_PHOTOS.find((s) => s.id === initialSampleId);
+      return found ? found.crop : '';
+    }
+    return '';
+  });
   const [loading, setLoading] = useState(false);
   const [analysisStep, setAnalysisStep] = useState<number>(1);
   const [analysisResult, setAnalysisResult] = useState<CropAnalysisResult | null>(null);
@@ -154,6 +163,7 @@ export const CropScannerModal: React.FC<CropScannerModalProps> = ({
 
     // 3. Compress image on client (scales 10MB down to ~150KB in 40ms without losing agronomic detail)
     setIsReadingFile(true);
+    setSampleCropHint('');
     compressImageFile(file, 1200, 0.82)
       .then((compressed) => {
         setPhotoDataUrl(compressed.dataUrl);
@@ -194,6 +204,7 @@ export const CropScannerModal: React.FC<CropScannerModalProps> = ({
     setPhotoDataUrl(sample.dataUrl);
     setSelectedFileName(`${sample.crop}_sample.jpg`);
     setSelectedFileSize('Sample');
+    setSampleCropHint(sample.crop);
     setFileValidationError(null);
     setAnalysisResult(null);
     setDiarySaved(false);
@@ -204,6 +215,7 @@ export const CropScannerModal: React.FC<CropScannerModalProps> = ({
     setPhotoDataUrl(null);
     setSelectedFileName(null);
     setSelectedFileSize(null);
+    setSampleCropHint('');
     setFileValidationError(null);
     setAnalysisResult(null);
   };
@@ -272,7 +284,9 @@ export const CropScannerModal: React.FC<CropScannerModalProps> = ({
             : 'image/jpeg',
           symptomsText: symptomsText.trim() || undefined,
           userNotes: symptomsText.trim() || undefined,
-          cropName: activeField?.crop || 'Cotton / कापूस',
+          cropName: autoDetectCrop ? (sampleCropHint || '') : (activeField?.crop || ''),
+          fieldCropHint: activeField?.crop || undefined,
+          autoDetectCrop,
           cropStage: activeField?.cropStage || 'Vegetative',
           partType: selectedPart,
           acreage: activeField?.acreage,
@@ -310,9 +324,10 @@ export const CropScannerModal: React.FC<CropScannerModalProps> = ({
   const handleSaveToDiary = () => {
     if (!analysisResult || !activeField) return;
     const directText = analysisResult.directAnswer || analysisResult.immediateAction;
+    const detectedCropTitle = analysisResult.identifiedCrop || activeField.crop;
     onSaveToDiary({
-      title: `${activeField.crop} - ${analysisResult.issueNameLocal}`,
-      description: `शेत: ${activeField.name}. थेट उपाय: ${directText}. लक्षणे: ${(analysisResult.symptomsObserved || []).join(', ')}`,
+      title: `${detectedCropTitle} - ${analysisResult.issueNameLocal}`,
+      description: `ओळखलेले पीक: ${detectedCropTitle} (शेत: ${activeField.name}). थेट उपाय: ${directText}. लक्षणे: ${(analysisResult.symptomsObserved || []).join(', ')}`,
       photoUrl: photoDataUrl || '',
     });
     if (onUpdateField) {
@@ -331,11 +346,15 @@ export const CropScannerModal: React.FC<CropScannerModalProps> = ({
 
   const readDiagnosisAloud = () => {
     if (!analysisResult) return;
-    const direct = analysisResult.directAnswer || analysisResult.immediateAction;
-    const text = `${analysisResult.issueNameLocal}. ${direct}. पुढील उपाय: ${
-      analysisResult.stepByStepSteps?.[0] || analysisResult.safeTreatmentOrganic?.[0] || ''
-    }`;
-    SpeechService.speak(text, language);
+    const whatHappened =
+      analysisResult.whatHappenedToPlant || analysisResult.directAnswer || analysisResult.immediateAction;
+    const parts = [
+      `${analysisResult.issueNameLocal}. ${whatHappened}`,
+      analysisResult.solutionOrganic ? analysisResult.solutionOrganic : '',
+      analysisResult.solutionInorganic ? analysisResult.solutionInorganic : '',
+      analysisResult.solutionDomestic ? analysisResult.solutionDomestic : '',
+    ].filter(Boolean);
+    SpeechService.speak(parts.join(' '), language);
   };
 
   // Build numbered steps from result
@@ -418,27 +437,49 @@ export const CropScannerModal: React.FC<CropScannerModalProps> = ({
           </button>
         </div>
 
-        {/* Active Field Banner */}
-        {activeField && (
-          <div className="bg-emerald-50/90 border-b border-emerald-100 px-4 py-2 flex items-center justify-between text-xs">
-            <div className="flex items-center gap-1.5 overflow-hidden">
-              <span className="text-emerald-800 font-bold">तपासणीसाठी शेत:</span>
-              <span className="font-extrabold text-emerald-950 truncate">
-                🌾 {activeField.name} — {activeField.crop}
-                <span className="text-stone-500 font-normal ml-1">({activeField.cropStage} • {activeField.acreage} {activeField.acreageUnit || 'एकर'})</span>
+        {/* Active Field & Auto-Detect Crop Banner */}
+        <div className="bg-emerald-50/90 border-b border-emerald-100 px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex items-center gap-2 flex-wrap">
+            <button
+              type="button"
+              onClick={() => setAutoDetectCrop((prev) => !prev)}
+              className={`px-2.5 py-1 rounded-lg font-extrabold text-[11px] flex items-center gap-1.5 border transition-all cursor-pointer shadow-2xs ${
+                autoDetectCrop
+                  ? 'bg-emerald-700 text-white border-emerald-800'
+                  : 'bg-white text-emerald-900 border-emerald-300 hover:bg-emerald-100'
+              }`}
+            >
+              <Sparkles className="w-3.5 h-3.5 text-amber-300" />
+              <span>
+                {autoDetectCrop
+                  ? language === 'mr'
+                    ? 'AI पीक आपोआप ओळखेल (Auto-Detect ON)'
+                    : language === 'hi'
+                    ? 'AI फसल स्वतः पहचानेगा (Auto-Detect ON)'
+                    : 'AI Auto-Detect Crop: ON'
+                  : language === 'mr'
+                  ? `शेत पीक वापरा: ${activeField?.crop || ''}`
+                  : language === 'hi'
+                  ? `खेत की फसल: ${activeField?.crop || ''}`
+                  : `Use Field Crop: ${activeField?.crop || ''}`}
               </span>
-            </div>
-            {profile.fields.length > 1 && (
-              <button
-                type="button"
-                onClick={() => setIsFieldSelectorOpen(true)}
-                className="shrink-0 ml-2 px-2.5 py-1 bg-white hover:bg-emerald-100 text-emerald-800 font-bold text-[11px] rounded-lg border border-emerald-200 transition-colors shadow-xs cursor-pointer"
-              >
-                बदला
-              </button>
+            </button>
+            {activeField && (
+              <span className="text-[11px] text-emerald-900 font-semibold truncate">
+                🌾 {activeField.name} ({activeField.acreage} {activeField.acreageUnit || 'एकर'})
+              </span>
             )}
           </div>
-        )}
+          {activeField && profile.fields.length > 1 && (
+            <button
+              type="button"
+              onClick={() => setIsFieldSelectorOpen(true)}
+              className="shrink-0 px-2.5 py-1 bg-white hover:bg-emerald-100 text-emerald-800 font-bold text-[11px] rounded-lg border border-emerald-200 transition-colors shadow-xs cursor-pointer"
+            >
+              शेत बदला
+            </button>
+          )}
+        </div>
 
         {/* Mode Selector Tabs (Photo Scan vs Symptom Diagnosis) */}
         <div className="bg-white border-b border-stone-200 px-4 pt-2.5 flex gap-2">
@@ -799,45 +840,164 @@ export const CropScannerModal: React.FC<CropScannerModalProps> = ({
           {/* ============================================================== */}
           {analysisResult && (
             <div className="space-y-4 pt-1">
-              {/* 1. DIRECT ASSESSMENT & ANSWER BANNER (AT VERY TOP) */}
-              <div className="bg-gradient-to-br from-emerald-600 to-teal-700 text-white p-4 rounded-2xl shadow-md space-y-2">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-base">⚡</span>
-                    <span className="font-extrabold text-xs uppercase tracking-wider text-emerald-100">
-                      {t.directAnswerLabel}
-                    </span>
+              {/* 1. FIRST: WHAT HAPPENED TO THE PLANT */}
+              <div className="bg-gradient-to-br from-emerald-700 to-teal-800 text-white p-4.5 rounded-2xl shadow-md space-y-2.5">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="space-y-1">
+                    <div className="inline-flex items-center gap-1.5 bg-amber-400/20 border border-amber-300/40 text-amber-200 px-2.5 py-0.5 rounded-lg text-[11px] font-extrabold">
+                      <Sparkles className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                      <span>
+                        {language === 'mr'
+                          ? `ओळखलेले पीक: ${analysisResult.identifiedCrop}`
+                          : language === 'hi'
+                          ? `पहचानी गई फसल: ${analysisResult.identifiedCrop}`
+                          : `Auto-Detected Crop: ${analysisResult.identifiedCrop}`}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5 pt-0.5">
+                      <span className="text-base">🌱</span>
+                      <span className="font-extrabold text-[11px] uppercase tracking-wider text-emerald-100">
+                        {language === 'mr'
+                          ? '१. पिकाला नेमके काय झाले आहे? (What Happened to the Plant)'
+                          : language === 'hi'
+                          ? '1. पौधे को क्या हुआ है? (What Happened to the Plant)'
+                          : '1. What Happened to the Plant'}
+                      </span>
+                    </div>
+                    <h4 className="text-base font-black leading-snug text-white">
+                      {analysisResult.issueNameLocal}
+                    </h4>
+                    <div className="text-[11px] text-emerald-100/90 italic">
+                      {analysisResult.identifiedCrop} • {analysisResult.issueNameScientific}
+                    </div>
                   </div>
                   <button
+                    type="button"
                     onClick={readDiagnosisAloud}
-                    className="p-1.5 rounded-lg bg-white/20 hover:bg-white/30 text-white cursor-pointer transition-transform active:scale-95"
+                    className="p-2 rounded-xl bg-white/20 hover:bg-white/30 text-white cursor-pointer transition-transform active:scale-95 shrink-0"
                     title={t.readAloud}
                   >
                     <Volume2 className="w-4 h-4" />
                   </button>
                 </div>
-                <h4 className="text-sm font-extrabold leading-relaxed text-emerald-50">
-                  {analysisResult.directAnswer || analysisResult.directAssessment ||
+
+                <p className="text-xs sm:text-[13px] font-medium leading-relaxed text-emerald-50 bg-black/15 p-3 rounded-xl border border-white/15">
+                  {analysisResult.whatHappenedToPlant ||
+                    analysisResult.directAnswer ||
+                    analysisResult.directAssessment ||
                     `${analysisResult.issueNameLocal} — ${analysisResult.immediateAction}`}
-                </h4>
+                </p>
               </div>
 
-              {/* DETAILED PARAGRAPHS ANALYSIS SECTION */}
-              {analysisResult.detailedAnalysisParagraphs && (
-                <div className="bg-white p-4.5 rounded-2xl border border-emerald-200 shadow-sm space-y-2.5">
-                  <div className="flex items-center gap-2 border-b border-emerald-100 pb-2">
-                    <div className="p-1.5 bg-emerald-100 text-emerald-800 rounded-lg text-xs font-bold flex items-center justify-center">
-                      📖
-                    </div>
-                    <h4 className="font-extrabold text-xs text-emerald-950 uppercase tracking-wider">
-                      सविस्तर कृषी माहिती व सखोल विश्लेषण (Detailed Agronomic Analysis)
+              {/* 2. SOLUTIONS: ORGANIC, INORGANIC, AND DOMESTIC WAYS */}
+              <div className="bg-white p-4 rounded-2xl border-2 border-emerald-200 shadow-sm space-y-3">
+                <div className="flex items-center justify-between border-b border-stone-100 pb-2.5">
+                  <div className="flex items-center gap-2">
+                    <Sparkles className="w-4 h-4 text-emerald-600" />
+                    <h4 className="font-black text-xs uppercase tracking-wider text-stone-900">
+                      {language === 'mr'
+                        ? '२. उपाययोजना (Solutions: सेंद्रिय • रासायनिक • घरगुती)'
+                        : language === 'hi'
+                        ? '2. समाधान (Solutions: जैविक • रासायनिक • घरेलू)'
+                        : '2. Solutions (Organic • Inorganic • Domestic)'}
                     </h4>
                   </div>
-                  <div className="text-xs text-stone-800 leading-relaxed space-y-3 pt-1 font-medium whitespace-pre-line">
-                    {analysisResult.detailedAnalysisParagraphs}
-                  </div>
                 </div>
-              )}
+
+                {/* 2A. ORGANIC WAY */}
+                <div className="bg-emerald-50/90 border border-emerald-300 p-3.5 rounded-xl space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 font-extrabold text-xs text-emerald-950">
+                      <Sprout className="w-4 h-4 text-emerald-700 shrink-0" />
+                      <span>
+                        {language === 'mr'
+                          ? 'अ) सेंद्रिय उपाय (Organic Way)'
+                          : language === 'hi'
+                          ? 'क) जैविक तरीका (Organic Way)'
+                          : 'A) Organic Way'}
+                      </span>
+                    </div>
+                    {analysisResult.solutionOrganic && (
+                      <button
+                        type="button"
+                        onClick={() => SpeechService.speak(analysisResult.solutionOrganic || '', language)}
+                        className="p-1 rounded-lg bg-white/80 hover:bg-white text-emerald-800 border border-emerald-200 cursor-pointer"
+                        title={t.readAloud}
+                      >
+                        <Volume2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                  <p className="text-xs text-emerald-950 leading-relaxed font-medium">
+                    {analysisResult.solutionOrganic ||
+                      (analysisResult.organicAlternatives || analysisResult.safeTreatmentOrganic || []).join(' ')}
+                  </p>
+                </div>
+
+                {/* 2B. INORGANIC / CHEMICAL WAY */}
+                <div className="bg-amber-50/90 border border-amber-300 p-3.5 rounded-xl space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 font-extrabold text-xs text-amber-950">
+                      <FlaskConical className="w-4 h-4 text-amber-700 shrink-0" />
+                      <span>
+                        {language === 'mr'
+                          ? 'ब) रासायनिक उपाय (Inorganic Way)'
+                          : language === 'hi'
+                          ? 'ख) रासायनिक तरीका (Inorganic Way)'
+                          : 'B) Inorganic / Chemical Way'}
+                      </span>
+                    </div>
+                    {analysisResult.solutionInorganic && (
+                      <button
+                        type="button"
+                        onClick={() => SpeechService.speak(analysisResult.solutionInorganic || '', language)}
+                        className="p-1 rounded-lg bg-white/80 hover:bg-white text-amber-900 border border-amber-200 cursor-pointer"
+                        title={t.readAloud}
+                      >
+                        <Volume2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                  <p className="text-xs text-amber-950 leading-relaxed font-medium">
+                    {analysisResult.solutionInorganic ||
+                      (analysisResult.safeTreatmentChemical || []).join(' ')}
+                  </p>
+                </div>
+
+                {/* 2C. DOMESTIC / HOME REMEDY WAY */}
+                <div className="bg-sky-50/90 border border-sky-300 p-3.5 rounded-xl space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 font-extrabold text-xs text-sky-950">
+                      <Home className="w-4 h-4 text-sky-700 shrink-0" />
+                      <span>
+                        {language === 'mr'
+                          ? 'क) घरगुती उपाय (Domestic Way)'
+                          : language === 'hi'
+                          ? 'ग) घरेलू तरीका (Domestic Way)'
+                          : 'C) Domestic / Home Remedy Way'}
+                      </span>
+                    </div>
+                    {analysisResult.solutionDomestic && (
+                      <button
+                        type="button"
+                        onClick={() => SpeechService.speak(analysisResult.solutionDomestic || '', language)}
+                        className="p-1 rounded-lg bg-white/80 hover:bg-white text-sky-900 border border-sky-200 cursor-pointer"
+                        title={t.readAloud}
+                      >
+                        <Volume2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                  <p className="text-xs text-sky-950 leading-relaxed font-medium">
+                    {analysisResult.solutionDomestic ||
+                      (language === 'mr'
+                        ? '२ लिटर आंबट ताक व १० ग्रॅम हिंग १५ लिटर पाण्यात मिसळून फवारा किंवा लसूण-मिरची अर्काची फवारणी करा.'
+                        : language === 'hi'
+                        ? '2 लीटर खट्टी छाछ और 10 ग्राम हींग 15 लीटर पानी में मिलाकर छिड़कें या लहसुन-मिर्च अर्क का प्रयोग करें।'
+                        : 'Mix 2L sour buttermilk with 10g asafoetida in 15L water or spray a strained garlic-chili-soap water extract on leaf undersides.')}
+                  </p>
+                </div>
+              </div>
 
               {/* Confidence Meter Banner */}
               <div
@@ -879,33 +1039,8 @@ export const CropScannerModal: React.FC<CropScannerModalProps> = ({
                 </div>
               </div>
 
-              {/* 2. IDENTIFIED ISSUE HEADER */}
+              {/* DETAILED ADVISORY & PHOTO INSIGHTS */}
               <div className="bg-white p-4 rounded-2xl border border-stone-200 shadow-sm space-y-3">
-                <div className="border-b border-stone-100 pb-2.5 flex items-start justify-between">
-                  <div>
-                    <div className="text-[10px] font-bold uppercase text-stone-500 tracking-wider">
-                      ओळखलेली समस्या (Problem Identified)
-                    </div>
-                    <h4 className="text-base font-extrabold text-stone-900 leading-snug">
-                      {analysisResult.issueNameLocal}
-                    </h4>
-                    <div className="text-xs text-stone-500 italic mt-0.5">
-                      {analysisResult.issueNameScientific} • वर्गवारी: {analysisResult.category}
-                    </div>
-                  </div>
-                  <span className="text-xs px-2.5 py-1 rounded-lg font-bold bg-emerald-50 text-emerald-800 border border-emerald-200">
-                    {analysisResult.identifiedCrop}
-                  </span>
-                </div>
-
-                {/* Direct Assessment */}
-                {analysisResult.directAssessment && (
-                  <div className="text-xs text-stone-700 leading-relaxed font-medium bg-stone-50 p-3 rounded-xl border border-stone-100">
-                    <span className="font-bold text-stone-900">थेट मूल्यांकन: </span>
-                    {analysisResult.directAssessment}
-                  </div>
-                )}
-
                 {/* COMPREHENSIVE DETAILED PARAGRAPH ADVISORY (Precautions, Conditions, Fertilizers, Organic) */}
                 {analysisResult.detailedAnalysisParagraphs && (
                   <div className="bg-linear-to-br from-emerald-50/70 via-stone-50 to-amber-50/60 p-4 rounded-2xl border-2 border-emerald-300 shadow-xs space-y-3">
